@@ -2989,6 +2989,7 @@ async function pantallaCruce(periodo, fecha) {
   var s = r.resumen;
   var ETIQ = {
     DOCUMENTADA:             ['documentada', 'p-ok'],
+    NOTA_DUPLICADA:          ['nota duplicada', 'p-crit'],
     NOTA_EN_BORRADOR:        ['nota en borrador', 'p-warn'],
     NOTA_SIN_MENCION:        ['nota sin mención', 'p-warn'],
     SIN_NOTA_EN_CONSULTORIO: ['sin nota en consultorio', 'p-crit'],
@@ -2997,12 +2998,15 @@ async function pantallaCruce(periodo, fecha) {
     SIN_LLAVE_EN_SEDE:       ['no está en esa sede', 'p-crit'],
     NO_VERIFICABLE:          ['no verificable', 'p-neutral']
   };
-  /* Peor primero. «Nota sin mención» y «en borrador» van arriba de los
-     faltantes puros a propósito: son los que nadie va a revisar solo. */
-  var PESO = { NOTA_SIN_MENCION: 0, NOTA_EN_BORRADOR: 1,
-               SIN_NOTA_EN_CONSULTORIO: 2, SIN_NOTA_EN_SEDE: 2,
-               NO_ESTA_EN_CONSULTORIO: 3, SIN_LLAVE_EN_SEDE: 3,
-               NO_VERIFICABLE: 4, DOCUMENTADA: 5 };
+  /* Peor primero. «Nota duplicada» encabeza porque es la única que antes
+     se contaba como documentada: una nota copiada pasa todas las pruebas
+     de que exista y nombre el material. «Nota sin mención» y «en borrador»
+     van arriba de los faltantes puros a propósito: son los que nadie va a
+     revisar solo. */
+  var PESO = { NOTA_DUPLICADA: 0, NOTA_SIN_MENCION: 1, NOTA_EN_BORRADOR: 2,
+               SIN_NOTA_EN_CONSULTORIO: 3, SIN_NOTA_EN_SEDE: 3,
+               NO_ESTA_EN_CONSULTORIO: 4, SIN_LLAVE_EN_SEDE: 4,
+               NO_VERIFICABLE: 5, DOCUMENTADA: 6 };
   var filas = (r.filas || []).slice().sort(function (a, b) {
     if (PESO[a.estado] !== PESO[b.estado]) return PESO[a.estado] - PESO[b.estado];
     return String(a.fecha + a.hora).localeCompare(String(b.fecha + b.hora));
@@ -3045,7 +3049,8 @@ async function pantallaCruce(periodo, fecha) {
           ' por confirmar</span>' : '') + '</p>' +
         ((faltantes || porConfirmar)
           ? '<p class="mini">' +
-            [s.nota_sin_mencion ? s.nota_sin_mencion + ' con nota que no nombra el inyectable' : '',
+            [s.duplicadas ? s.duplicadas + ' con la nota copiada de una anterior' : '',
+             s.nota_sin_mencion ? s.nota_sin_mencion + ' con nota que no nombra el inyectable' : '',
              s.en_borrador ? s.en_borrador + ' con la nota todavía en borrador' : '',
              s.sin_nota ? s.sin_nota + ' con expediente pero sin nota de ese día' : '',
              s.sin_expediente ? s.sin_expediente + ' que no están en ese expediente' : '',
@@ -3061,6 +3066,14 @@ async function pantallaCruce(periodo, fecha) {
         'aquí la nota es además lo único que explica a dónde fue ese material.</div>'
       : (s.aplicaciones && !porConfirmar
           ? '<div class="aviso a-ok">Todas documentadas.</div>' : '')) +
+
+    (s.duplicadas
+      ? '<div class="aviso a-err"><b>' + s.duplicadas + ' con la nota copiada de otra ' +
+        'anterior.</b> El relato del procedimiento es el mismo que el de una nota previa ' +
+        'de esa misma paciente, salvo los números. Una nota así cumple la forma —existe y ' +
+        'nombra el material— pero no describe lo que pasó ese día, así que no comprueba la ' +
+        'salida del almacén. Hay que leerla y, si la sesión sí ocurrió, escribirla de nuevo.</div>'
+      : '') +
 
     (s.en_borrador
       ? '<div class="aviso a-warn"><b>' + s.en_borrador + ' con la nota en borrador.</b> ' +
