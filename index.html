@@ -3124,6 +3124,381 @@ async function pantallaCruce(periodo, fecha) {
   $('cxFecha').onchange = function () { pantallaCruce(CRUCE.periodo, this.value); };
 }
 
+/* ------------------------------------------------------------------ */
+/* Consumo interno — lo que gasta la clínica sin paciente ni caja      */
+/* ------------------------------------------------------------------ */
+
+/* Las dos puertas que ya existían tienen dueño: la aplicación sale a
+   nombre de una paciente y la caja a nombre de una cirugía. Ésta no.
+   Por eso pide el ÁREA: sin ella sería la puerta por donde se va todo
+   lo que nadie quiso explicar, y las existencias volverían a mentir
+   —que es exactamente el problema que vino a resolver. */
+
+var CONSUMO = { ubic_id: '', nombre: '', sede: '', lotes: [], areas: [],
+                lineas: [], area: '', nota: '', client_id: '' };
+var CONSREP = { periodo: 'mes', fecha: '' };
+
+function puedeConsumoInterno() {
+  var r = String(estado.sesion && estado.sesion.rol).toUpperCase();
+  return r === 'DIRECTOR' || r === 'GERENCIA' || r === 'REGULATORIO' || r === 'ALMACEN';
+}
+
+function pantallaConsumo(ubicId) { return abrirConsumo(ubicId || ''); }
+
+function pantallaConsumoElegir(opciones, aviso) {
+  encabezado('Consumo interno', '¿De cuál almacén sale?');
+  pintar(
+    (aviso ? '<div class="aviso a-err">' + esc(aviso) + '</div>' : '') +
+    '<div class="card"><h3>¿De cuál almacén sale?</h3>' +
+    '<p class="mini">Es de donde se va a descontar. El material de limpieza suele ' +
+    'vivir en el almacén del personal, no en farmacia.</p></div>' +
+    (opciones || []).map(function (u) {
+      return '<button class="baldosa fuerte ancha" data-cubic="' + esc(u.ubic_id) + '">' +
+        esc(u.nombre) +
+        (u.sede ? '<span class="q">' + esc(u.sede) + '</span>' : '') + '</button>';
+    }).join('') +
+    '<button class="b-ghost" id="nV">Volver</button>');
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-cubic]'), function (b) {
+    b.onclick = function () { abrirConsumo(this.getAttribute('data-cubic')); };
+  });
+  $('nV').onclick = function () { pantallaInicio(); };
+}
+
+async function abrirConsumo(ubicId) {
+  encabezado('Consumo interno', 'Lo que gasta la clínica');
+  pintar('<div class="card"><p class="sub">Cargando…</p></div>');
+
+  var r;
+  try {
+    r = await enviar({ accion: 'consumo_disponible', ubic_id: ubicId || '' }, true);
+  } catch (e) {
+    return pintar('<div class="aviso a-err">Sin conexión. Esto necesita señal, porque ' +
+      'valida contra la existencia real antes de descontar.</div>' +
+      '<button class="b-ghost" onclick="pantallaInicio()">Volver</button>');
+  }
+  if (!r.ok && r.elegir) return pantallaConsumoElegir(r.opciones, r.error);
+  if (!r.ok) return pintar('<div class="aviso a-err">' + esc(r.error) + '</div>' +
+    '<button class="b-ghost" onclick="pantallaInicio()">Volver</button>');
+
+  CONSUMO = { ubic_id: r.ubic_id, nombre: r.nombre, sede: r.sede || '',
+              lotes: r.lotes || [], areas: r.areas || [],
+              almacenes: r.almacenes || [], puede: !!r.puede_registrar,
+              lineas: [], area: '', nota: '', client_id: idCliente() };
+  pintarConsumo('');
+}
+
+/** Lo que queda de un lote después de lo ya puesto en esta misma captura. */
+function restanteConsumo(loteId) {
+  var l = null;
+  CONSUMO.lotes.forEach(function (x) { if (x.lote_id === loteId) l = x; });
+  if (!l) return 0;
+  var usado = 0;
+  CONSUMO.lineas.forEach(function (x) { if (x.lote_id === loteId) usado += Number(x.cantidad); });
+  return Math.round((l.cantidad - usado) * 1000) / 1000;
+}
+
+function faltaParaConsumo() {
+  if (!CONSUMO.puede) return 'Su usuario no puede registrar salidas de consumo interno.';
+  if (!CONSUMO.lineas.length) return 'Falta poner al menos un renglón.';
+  if (!CONSUMO.area) return 'Falta decir qué área lo consumió.';
+  return '';
+}
+
+function pintarConsumo(busca) {
+  var q = plano(busca || '');
+  var hay = CONSUMO.lotes.filter(function (x) {
+    if (restanteConsumo(x.lote_id) <= 0) return false;
+    if (!q) return true;
+    return plano(x.sku + ' ' + x.nombre + ' ' + x.lote_id + ' ' +
+                 (x.lote_proveedor || '')).indexOf(q) >= 0;
+  });
+
+  /* El que caduca primero de cada clave va marcado, igual que al aplicar:
+     lo que se gasta por dentro también debería salir por orden. */
+  var primero = {}, cuantos = {};
+  hay.forEach(function (x) {
+    cuantos[x.sku] = (cuantos[x.sku] || 0) + 1;
+    if (!x.caducidad) return;
+    if (!primero[x.sku] || x.caducidad < primero[x.sku]) primero[x.sku] = x.caducidad;
+  });
+
+  var puesto = CONSUMO.lineas.reduce(function (a, x) { return a + Number(x.cantidad); }, 0);
+  var falta = faltaParaConsumo();
+
+  pintar(
+    '<div class="card"><h3>' + esc(CONSUMO.nombre) + '</h3>' +
+    (CONSUMO.sede ? '<p class="mini mono">' + esc(CONSUMO.sede) + '</p>' : '') +
+    '<p class="mini">Para lo que se gasta <b>dentro</b> de la clínica y no se le puede ' +
+    'cargar a nadie: fundas de camilla, material de limpieza, lo que ocupa la central ' +
+    'de enfermería. Sale del almacén y no vuelve.' +
+    ((CONSUMO.almacenes || []).length > 1
+      ? ' <a href="#" id="nCambiar">Cambiar de almacén</a>.' : '') + '</p>' +
+    '<p class="mini">¿Se echó a perder o se venció? Eso <b>no</b> es consumo: va por ' +
+    '«Lotes y bajas», que lo manda a residuos y lo cuenta como merma.</p></div>' +
+
+    '<div class="card"><h3>¿Qué área lo consumió?</h3>' +
+    '<p class="mini">Es lo que después contesta en qué se gasta el material que no es ' +
+    'de ninguna paciente. Sin esto el gasto se descuenta pero queda sin dueño.</p>' +
+    '<div class="rejilla">' +
+    CONSUMO.areas.map(function (a) {
+      return '<button class="' + (CONSUMO.area === a.id ? 'b-dark' : 'b-ghost') +
+        '" data-narea="' + esc(a.id) + '" style="text-align:left">' +
+        esc(a.nombre) + '</button>';
+    }).join('') + '</div></div>' +
+
+    (CONSUMO.lineas.length
+      ? '<div class="card"><h3>' + CONSUMO.lineas.length + ' renglón(es) · ' +
+        puesto + ' pieza(s)</h3>' +
+        CONSUMO.lineas.map(function (x, i) {
+          return '<div class="fila-lote"><span class="t">' +
+            '<span class="n">' + esc(x.nombre) + ' · ' + x.cantidad + ' ' +
+              esc(x.cantidad === 1 ? x.unidad : plural(x.unidad)) + '</span>' +
+            '<span class="c">' + esc(x.lote_id) +
+              (x.caducidad ? ' · cad ' + esc(x.caducidad) : '') + '</span></span>' +
+            '<button class="b-ghost" data-nquitar="' + i + '" style="width:auto;margin:0">Quitar</button>' +
+            '</div>';
+        }).join('') + '</div>'
+      : '') +
+
+    '<div class="card"><h3>Agregar</h3>' +
+    '<div class="buscador">' +
+    '<input id="nBusca" placeholder="Busca el insumo o escanea…" autocomplete="off" value="' +
+      esc(busca || '') + '">' +
+    '<button class="b-dark" id="nEscan">Escanear</button></div>' +
+    (hay.length
+      ? hay.slice(0, 40).map(function (x) {
+          var urge = x.caducidad && x.caducidad === primero[x.sku] && cuantos[x.sku] > 1;
+          return '<div class="fila-lote"><span class="t">' +
+            '<span class="n">' + esc(x.nombre) + '</span>' +
+            '<span class="c">' + esc(x.lote_id) + ' · quedan ' + restanteConsumo(x.lote_id) +
+              ' ' + esc(plural(x.unidad)) +
+              (x.caducidad ? ' · cad ' + esc(x.caducidad) : ' · sin caducidad') + '</span></span>' +
+            (x.controlado
+              ? '<span class="pill p-crit">libro</span>'
+              : (urge ? '<span class="pill p-warn">sale primero</span>' : '')) +
+            (x.controlado ? ''
+              : '<button class="b-dark" data-nponer="' + esc(x.lote_id) +
+                '" style="width:auto;margin:0">Poner</button>') +
+            '</div>';
+        }).join('')
+      : '<p class="mini">' + (busca
+          ? 'Nada con eso en este almacén.'
+          : 'Este almacén no tiene existencia.') + '</p>') +
+    '</div>' +
+
+    '<div class="card"><h3>Nota</h3>' +
+    '<p class="mini">Opcional: para qué fue, si hace falta entenderlo después.</p>' +
+    '<textarea id="nNota" rows="2" placeholder="Opcional">' + esc(CONSUMO.nota || '') + '</textarea></div>' +
+
+    (falta ? '<div class="aviso a-info">' + esc(falta) + '</div>' : '') +
+    '<button class="b-dark" id="nGuardar"' + (falta ? ' disabled' : '') +
+      '>Registrar el consumo</button>' +
+    '<button class="b-ghost" id="nV">Volver sin guardar</button>');
+
+  var recordar = function () { if ($('nNota')) CONSUMO.nota = $('nNota').value; };
+  if ($('nNota')) $('nNota').oninput = recordar;
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-narea]'), function (b) {
+    b.onclick = function () {
+      recordar();
+      CONSUMO.area = this.getAttribute('data-narea');
+      pintarConsumo($('nBusca') ? $('nBusca').value : '');
+    };
+  });
+
+  if ($('nCambiar')) $('nCambiar').onclick = function (e) {
+    e.preventDefault();
+    if (CONSUMO.lineas.length &&
+        !confirm('Tienes ' + CONSUMO.lineas.length + ' renglón(es) puestos de ' +
+                 CONSUMO.nombre + '. Al cambiar de almacén se quitan, porque son lotes ' +
+                 'de ese inventario. ¿Cambiar?')) return;
+    pantallaConsumoElegir(CONSUMO.almacenes.map(function (a) {
+      return { ubic_id: a.ubic_id, nombre: a.nombre, sede: a.sede };
+    }), '');
+  };
+
+  var lanzar = function () { recordar(); pintarConsumo($('nBusca').value); };
+  $('nBusca').onkeydown = function (e) { if (e.key === 'Enter') lanzar(); };
+  $('nBusca').onchange = lanzar;
+  $('nEscan').onclick = function () {
+    recordar();
+    leerCodigo({
+      alLeer: function (txt) {
+        var folio = String(txt || '').trim().toUpperCase();
+        var existe = CONSUMO.lotes.some(function (x) { return x.lote_id === folio; });
+        pintarConsumo(folio);
+        if (!existe) alertar('Ese folio no tiene existencia en este almacén.');
+      },
+      alTeclear: function () { pintarConsumo(''); },
+      alCancelar: function () { pintarConsumo($('nBusca') ? $('nBusca').value : ''); }
+    });
+  };
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-nponer]'), function (b) {
+    b.onclick = function () {
+      recordar();
+      var loteId = this.getAttribute('data-nponer');
+      var queda = restanteConsumo(loteId);
+      var txt = prompt('¿Cuántas piezas? Quedan ' + queda + '.', '1');
+      if (txt === null) return;
+      var cant = parseFloat(String(txt).trim());
+      if (!(cant > 0)) return alertar('La cantidad tiene que ser mayor que cero.');
+      if (cant - queda > 0.0001) return alertar('No alcanza: quedan ' + queda + '.');
+      var l = null;
+      CONSUMO.lotes.forEach(function (x) { if (x.lote_id === loteId) l = x; });
+      CONSUMO.lineas.push({ sku: l.sku, lote_id: l.lote_id, cantidad: cant,
+                            nombre: l.nombre, unidad: l.unidad, caducidad: l.caducidad });
+      pintarConsumo('');
+    };
+  });
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-nquitar]'), function (b) {
+    b.onclick = function () {
+      recordar();
+      CONSUMO.lineas.splice(Number(this.getAttribute('data-nquitar')), 1);
+      pintarConsumo($('nBusca') ? $('nBusca').value : '');
+    };
+  });
+
+  $('nGuardar').onclick = guardarConsumo;
+  $('nV').onclick = function () { pantallaInicio(); };
+}
+
+async function guardarConsumo() {
+  if ($('nNota')) CONSUMO.nota = $('nNota').value.trim();
+  var falta = faltaParaConsumo();
+  if (falta) return alertar(falta);
+
+  var area = null;
+  CONSUMO.areas.forEach(function (a) { if (a.id === CONSUMO.area) area = a; });
+  var piezas = CONSUMO.lineas.reduce(function (a, x) { return a + Number(x.cantidad); }, 0);
+  if (!confirm('Se van a descontar ' + piezas + ' pieza(s) de ' + CONSUMO.nombre +
+               ' como consumo de ' + (area ? area.nombre.toLowerCase() : CONSUMO.area) +
+               '. Esto no se deshace desde la app. ¿Registrar?')) return;
+
+  var b = $('nGuardar');
+  b.disabled = true; b.textContent = 'Registrando…';
+  var r;
+  try {
+    r = await enviar({ accion: 'consumo_guardar', ubic_id: CONSUMO.ubic_id,
+      area: CONSUMO.area, nota: CONSUMO.nota,
+      lineas: CONSUMO.lineas.map(function (x) {
+        return { sku: x.sku, lote_id: x.lote_id, cantidad: x.cantidad };
+      }), client_id: CONSUMO.client_id }, true);
+  } catch (e) {
+    b.disabled = false; b.textContent = 'Registrar el consumo';
+    return alertar('No se registró: ' + e.message);
+  }
+  if (!r.ok) {
+    b.disabled = false; b.textContent = 'Registrar el consumo';
+    return alertar(r.error);
+  }
+
+  encabezado('Consumo registrado', esc(r.folio || ''));
+  pintar(
+    '<div class="aviso a-ok">' + (r.duplicado
+      ? 'Ese consumo ya estaba registrado. No se descontó dos veces.'
+      : r.renglones + ' renglón(es) descontados de ' + esc(r.nombre_ubic) +
+        ', a cuenta de ' + esc(String(r.area_nombre || '').toLowerCase()) + '.') + '</div>' +
+    (r.detalle
+      ? '<div class="card">' + r.detalle.map(function (d) {
+          return '<div class="fila-lote"><span class="t">' +
+            '<span class="n">' + esc(d.nombre) + ' · ' + d.cantidad + ' ' +
+              esc(d.cantidad === 1 ? d.unidad : plural(d.unidad)) + '</span>' +
+            '<span class="c">' + esc(d.lote_id) + '</span></span></div>';
+        }).join('') + '</div>'
+      : '') +
+    '<button class="b-dark" id="nOtro">Registrar otro</button>' +
+    '<button class="b-ghost" onclick="pantallaInicio()">Volver al inicio</button>');
+
+  $('nOtro').onclick = function () { abrirConsumo(CONSUMO.ubic_id); };
+}
+
+/* ---------------- la capa de lectura ---------------- */
+
+async function pantallaConsumoReporte(periodo, fecha) {
+  CONSREP.periodo = periodo || CONSREP.periodo || 'mes';
+  CONSREP.fecha = fecha || CONSREP.fecha || hoyFront_();
+
+  encabezado('Consumo interno', 'En qué se va el material que no es de nadie');
+  pintar('<div class="card"><p class="sub">Cargando…</p></div>');
+
+  var r;
+  try {
+    r = await enviar({ accion: 'consumo_reporte',
+                       periodo: CONSREP.periodo, fecha: CONSREP.fecha }, true);
+  } catch (e) {
+    return pintar('<div class="aviso a-err">Sin conexión.</div>' +
+      '<button class="b-ghost" onclick="pantallaInicio()">Volver</button>');
+  }
+  if (!r.ok) return pintar('<div class="aviso a-err">' + esc(r.error) + '</div>' +
+    '<button class="b-ghost" onclick="pantallaInicio()">Volver</button>');
+
+  var s = r.resumen;
+
+  pintar(
+    '<div class="card">' +
+    '<div class="rejilla">' +
+    ['dia', 'semana', 'mes'].map(function (k) {
+      var txt = k === 'dia' ? 'Día' : (k === 'semana' ? 'Semana' : 'Mes');
+      return '<button class="' + (CONSREP.periodo === k ? 'b-dark' : 'b-ghost') +
+        '" data-nper="' + k + '">' + txt + '</button>';
+    }).join('') + '</div>' +
+    '<div class="campo"><label>Fecha de referencia</label>' +
+    '<input id="nrFecha" type="date" value="' + esc(CONSREP.fecha) + '"></div>' +
+    '<p class="mini mono">' + esc(r.periodo.etiqueta) + ' · ' +
+      esc(r.periodo.desde) + ' al ' + esc(r.periodo.hasta) + '</p></div>' +
+
+    '<div class="card"><h3>' + s.piezas + ' pieza(s) consumidas</h3>' +
+    '<p class="mini">' + s.salidas + ' salida(s) · ' + s.claves + ' clave(s) · ' +
+      s.areas + ' área(s)' +
+      (r.ver_costo && s.costo !== null ? ' · <b>' + pesos(s.costo) + '</b>' : '') + '</p>' +
+    '<p class="mini">Esto es sólo lo que la clínica se gasta por dentro. Lo que va en una ' +
+    'caja de cirugía no entra aquí: ya se cuenta en el costo de esa cirugía.</p>' +
+    (r.ver_costo && s.piezas_sin_precio
+      ? '<p class="mini"><span class="pill p-warn">' + s.piezas_sin_precio +
+        ' pieza(s) sin precio de lote</span> El costo de arriba se queda corto en esa parte.</p>'
+      : '') + '</div>' +
+
+    (r.areas.length
+      ? '<div class="card"><h3>Por área</h3>' +
+        r.areas.map(function (a) {
+          return '<div class="fila-lote"><span class="t">' +
+            '<span class="n">' + esc(a.nombre) +
+              (r.ver_costo && a.costo !== null ? ' · ' + pesos(a.costo) : '') + '</span>' +
+            '<span class="c">' + a.piezas + ' pieza(s)' +
+              (a.principales.length
+                ? ' · ' + a.principales.map(function (p) {
+                    return esc(p.nombre) + ' (' + p.piezas + ')';
+                  }).join(', ')
+                : '') + '</span></span>' +
+            (a.area === 'SIN_AREA' ? '<span class="pill p-neutral">sin área</span>' : '') +
+            '</div>';
+        }).join('') + '</div>'
+      : '') +
+
+    (r.claves.length
+      ? '<div class="card"><h3>Por producto</h3>' +
+        r.claves.map(function (x) {
+          return '<div class="fila-lote"><span class="t">' +
+            '<span class="n">' + esc(x.nombre) +
+              (r.ver_costo && x.costo !== null ? ' · ' + pesos(x.costo) : '') + '</span>' +
+            '<span class="c">' + x.piezas + ' ' + esc(plural(x.unidad)) + ' · ' +
+              esc(x.areas.join(', ')) +
+              (x.sin_precio ? ' · ' + x.sin_precio + ' sin precio' : '') +
+              '</span></span></div>';
+        }).join('') + '</div>'
+      : '<div class="aviso a-info">No hubo consumo interno en ese periodo.</div>') +
+
+    '<button class="b-ghost" onclick="pantallaInicio()">Volver</button>');
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-nper]'), function (b) {
+    b.onclick = function () { pantallaConsumoReporte(this.getAttribute('data-nper'), CONSREP.fecha); };
+  });
+  $('nrFecha').onchange = function () { pantallaConsumoReporte(CONSREP.periodo, this.value); };
+}
+
 function pantallaInicio() {
   encabezado('Almacén', estado.sesion ? estado.sesion.nombre : '');
   var c = estado.cat || { catalogo: [], almacenes: [] };
@@ -3157,6 +3532,17 @@ function pantallaInicio() {
        pregunta «¿cuánto cuesta este material?» no es de quirófano. */
     '<button class="baldosa" id="bCotizar">Cotizar material' +
       '<span class="q">Armar una lista y saber qué cuesta</span></button>' +
+
+    /* La tercera puerta de salida. Las otras dos tienen dueño —una paciente,
+       una cirugía— y por eso existían desde el principio; ésta no lo tiene y
+       por eso faltaba. Va en la portada de todos: el material de limpieza y
+       las fundas de camilla se gastan en las dos sedes. */
+    (puedeConsumoInterno()
+      ? '<button class="baldosa" id="bConsumo">Consumo interno' +
+        '<span class="q">Lo que gasta la clínica sin paciente</span></button>'
+      : '') +
+    '<button class="baldosa" id="bConsRep">En qué se va el material' +
+      '<span class="q">Consumo interno por área</span></button>' +
 
     (aplicaActiva()
       ? '<button class="baldosa fuerte ancha" id="bAplicar">Aplicar a paciente' +
@@ -3260,6 +3646,8 @@ function pantallaInicio() {
   if ($('bCuadre')) $('bCuadre').onclick = function () { pantallaCuadre(); };
   if ($('bReporte')) $('bReporte').onclick = function () { pantallaReporte('dia'); };
   if ($('bCruce')) $('bCruce').onclick = function () { pantallaCruce('dia'); };
+  if ($('bConsumo')) $('bConsumo').onclick = function () { pantallaConsumo(); };
+  if ($('bConsRep')) $('bConsRep').onclick = function () { pantallaConsumoReporte('mes'); };
   if ($('bCompra')) $('bCompra').onclick = function () { pantallaCompra(); };
   if ($('bMin')) $('bMin').onclick = function () { pantallaMinimos(); };
   if ($('bMin2')) $('bMin2').onclick = function () { pantallaMinimos(); };
