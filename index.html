@@ -2652,11 +2652,17 @@ async function pantallaEscaner() {
        dice cuántos quedaron fuera en vez de completarlos con ceros.
    ================================================================= */
 
-var COTIZA = { nombre: '', filas: [], r: null, busca: '' };
+var COTIZA = { nombre: '', filas: [], hipos: [], r: null, busca: '',
+               pronostico_id: '', procedimiento: '' };
 
-function pantallaCotizar() {
-  encabezado('Cotizar material', 'Qué cuesta una lista de insumos');
-  COTIZA.r = null;
+function pantallaCotizar(conservar) {
+  encabezado(COTIZA.pronostico_id ? 'Pronóstico' : 'Cotizar material',
+             COTIZA.pronostico_id ? COTIZA.pronostico_id
+                                  : 'Qué cuesta una lista de insumos');
+  /* Al reabrir un pronóstico guardado el cálculo ya viene hecho por el
+     servidor, con los precios de hoy. Tirarlo obligaría a recalcular
+     para ver lo que acabamos de recibir. */
+  if (!conservar) COTIZA.r = null;
   pintarCotizar();
 }
 
@@ -2704,6 +2710,8 @@ function pintarCotizar() {
         }).join('')) +
     '</div>' +
 
+    tarjetaHipotetico() +
+
     (COTIZA.filas.length
       ? '<div class="card"><h3>' + COTIZA.filas.length + ' renglón(es)</h3>' +
         COTIZA.filas.map(function (f, i) {
@@ -2717,7 +2725,10 @@ function pintarCotizar() {
         }).join('') +
         '<button class="b-primary" id="cCalc">Calcular el costo</button>' +
         '<button class="b-ghost" id="cLimpiar">Vaciar la lista</button></div>'
-      : '<div class="aviso a-info">Busque arriba y vaya agregando lo que lleva el caso.</div>') +
+      : ((COTIZA.hipos || []).length
+          ? '<div class="card"><button class="b-primary" id="cCalc">Calcular el costo</button>' +
+            '<button class="b-ghost" id="cLimpiar">Vaciar la lista</button></div>'
+          : '<div class="aviso a-info">Busque arriba y vaya agregando lo que lleva el caso.</div>')) +
 
     (COTIZA.r ? bloqueCotizacion(COTIZA.r) : '') +
 
@@ -2774,9 +2785,13 @@ function pintarCotizar() {
     };
   });
   if ($('cLimpiar')) $('cLimpiar').onclick = function () {
-    COTIZA.filas = []; COTIZA.r = null; pintarCotizar();
+    COTIZA.filas = []; COTIZA.hipos = []; COTIZA.r = null; pintarCotizar();
   };
+  cablearHipotetico(function () {
+    pintarCotizar($('cBusca') ? $('cBusca').value : COTIZA.busca);
+  });
   if ($('cCalc')) $('cCalc').onclick = calcularCotizacion;
+  if ($('cGuardarPron')) $('cGuardarPron').onclick = guardarPronostico;
   if ($('cPlantilla')) $('cPlantilla').onclick = guardarComoPlantilla;
   if ($('cCopiar')) $('cCopiar').onclick = copiarCotizacion;
 }
@@ -2822,15 +2837,16 @@ async function agregarEscaneadoACotizacion(txt) {
 async function calcularCotizacion() {
   var malas = COTIZA.filas.filter(function (f) { return !(Number(f.cantidad) > 0); });
   if (malas.length) return alertar('Hay renglones sin cantidad. Ponga cuánto lleva de cada uno.');
+  if (!COTIZA.filas.length && !(COTIZA.hipos || []).length) {
+    return alertar('No hay nada que calcular.');
+  }
 
   $('cCalc').disabled = true;
   $('cCalc').textContent = 'Calculando…';
   var r;
   try {
-    r = await enviar({ accion: 'cotizar_material',
-                       renglones: COTIZA.filas.map(function (f) {
-                         return { sku: f.sku, cantidad: Number(f.cantidad) };
-                       }) }, true);
+    r = await enviar({ accion: 'pronostico_calcular',
+                       renglones: renglonesDeCotiza_() }, true);
   } catch (e) {
     $('cCalc').disabled = false; $('cCalc').textContent = 'Calcular el costo';
     return alertar('Sin conexión. Una cotización necesita señal: lee los precios de los lotes.');
@@ -2856,6 +2872,11 @@ function bloqueCotizacion(r) {
           ? '<p class="mini"><b>' + pesos(t.costo_existencia) + '</b> de lo que ya está en el ' +
             'anaquel · <b>' + pesos(t.costo_estimado) + '</b> estimado de lo que habría que ' +
             'comprar, al último precio conocido.</p>'
+          : '') +
+        (t.costo_hipotetico
+          ? '<p class="mini"><b>' + pesos(t.costo_hipotetico) + '</b> de eso es material ' +
+            'cotizado que todavía no compra (' + t.hipoteticos + ' renglón(es)). ' +
+            'El costo comprobado es ' + pesos(t.costo_real) + '.</p>'
           : '')
       : '<p class="mini">' + t.renglones + ' renglón(es) · ' + t.piezas + ' pieza(s). ' +
         'Su cuenta no ve costos: esto le dice qué lleva el caso y si hay existencia.</p>') +
@@ -2886,6 +2907,15 @@ function bloqueCotizacion(r) {
     }).join('') + '</div>' +
 
     '<div class="card">' +
+    /* El nombre es el de arriba, el mismo que encabeza la cotización: dos
+       campos de nombre serían dos verdades distintas del mismo papel. */
+    (puedeGuardarPronostico()
+      ? '<button class="b-dark" id="cGuardarPron">' +
+        (COTIZA.pronostico_id ? 'Actualizar ' + esc(COTIZA.pronostico_id)
+                              : 'Guardar como pronóstico') + '</button>' +
+        '<p class="mini">Se guarda con el nombre de arriba. Guardado se puede reabrir, y ' +
+        'cuando se cierre la cirugía real se puede comparar contra lo que de verdad costó.</p>'
+      : '') +
     '<button class="b-dark" id="cCopiar">Copiar el resumen</button>' +
     '<button class="b-ghost" id="cPlantilla">Guardar esta lista como plantilla</button>' +
     '<p class="mini">La plantilla sirve para el siguiente caso igual: queda en «Ver ' +
@@ -2911,6 +2941,10 @@ function copiarCotizacion() {
     if (t.costo_estimado > 0) {
       l.push('  ' + pesos(t.costo_existencia) + ' en existencia · ' +
              pesos(t.costo_estimado) + ' estimado por comprar');
+    }
+    if (t.costo_hipotetico) {
+      l.push('  ' + pesos(t.costo_hipotetico) + ' es material cotizado que todavía no se ' +
+             'compra; el costo comprobado es ' + pesos(t.costo_real) + '.');
     }
     if (t.sin_precio) {
       l.push('  Ojo: ' + t.sin_precio + ' renglón(es) sin precio capturado quedaron fuera; ' +
@@ -3499,6 +3533,509 @@ async function pantallaConsumoReporte(periodo, fecha) {
   $('nrFecha').onchange = function () { pantallaConsumoReporte(CONSREP.periodo, this.value); };
 }
 
+/* ------------------------------------------------------------------ */
+/* Pronóstico de costo y costeo por paciente                           */
+/* ------------------------------------------------------------------ */
+
+var PRON = { lista: [], cargando: false };
+var CPAC = { periodo: 'mes', fecha: '', q: '' };
+
+function puedeGuardarPronostico() {
+  var r = String(estado.sesion && estado.sesion.rol).toUpperCase();
+  return r === 'DIRECTOR' || r === 'GERENCIA' || r === 'REGULATORIO';
+}
+
+/* Los renglones tal como los quiere el servidor: las claves reales y los
+   cotizados en una sola lista, porque un pronóstico es una sola cosa. */
+function renglonesDeCotiza_() {
+  return COTIZA.filas.map(function (f) {
+    return { sku: f.sku, cantidad: Number(f.cantidad) };
+  }).concat((COTIZA.hipos || []).map(function (h) {
+    return { hipotetico: true, nombre: h.nombre, unidad: h.unidad,
+             cantidad: Number(h.cantidad), precio: Number(h.precio),
+             proveedor: h.proveedor || '' };
+  }));
+}
+
+/* La tarjeta para meter algo que todavía no existe en el almacén.
+   Va después del buscador y no dentro de él a propósito: buscar es
+   encontrar lo que hay, y esto es declarar lo que no hay. */
+function tarjetaHipotetico() {
+  var ya = (COTIZA.hipos || []);
+  return '<div class="card"><h3>Agregar algo que todavía no tenemos</h3>' +
+    '<p class="mini">Para el material que no está en el almacén pero que ya le ' +
+    'cotizó el proveedor: una malla, un implante, un dispositivo nuevo. Suma al ' +
+    'total <b>marcado aparte</b>. No toca el inventario ni crea ninguna clave.</p>' +
+
+    '<div class="campo"><label>Qué es</label>' +
+    '<input id="hNom" autocomplete="off" placeholder="Ej. Malla biológica 10 × 15" value="' +
+      esc(COTIZA.hNom || '') + '"></div>' +
+    '<div class="rejilla">' +
+    '<div class="campo"><label>Cantidad</label>' +
+    '<input id="hCant" type="number" inputmode="decimal" min="0" step="any" value="' +
+      esc(String(COTIZA.hCant === undefined ? 1 : COTIZA.hCant)) + '"></div>' +
+    '<div class="campo"><label>Unidad</label>' +
+    '<input id="hUni" autocomplete="off" placeholder="pieza" value="' +
+      esc(COTIZA.hUni || '') + '"></div></div>' +
+    '<div class="rejilla">' +
+    '<div class="campo"><label>Precio cotizado (por unidad)</label>' +
+    '<input id="hPre" type="number" inputmode="decimal" min="0" step="any" value="' +
+      esc(String(COTIZA.hPre === undefined ? '' : COTIZA.hPre)) + '"></div>' +
+    '<div class="campo"><label>Proveedor</label>' +
+    '<input id="hProv" autocomplete="off" placeholder="Opcional" value="' +
+      esc(COTIZA.hProv || '') + '"></div></div>' +
+
+    (COTIZA.sugerencia
+      ? '<div class="aviso a-info">La última vez «' + esc(COTIZA.sugerencia.nombre) +
+        '» se cotizó en ' + pesos(COTIZA.sugerencia.precio) +
+        (COTIZA.sugerencia.proveedor ? ' con ' + esc(COTIZA.sugerencia.proveedor) : '') +
+        (COTIZA.sugerencia.fecha ? ' el ' + esc(COTIZA.sugerencia.fecha) : '') +
+        '. <a href="#" id="hUsar">Usar ese precio</a>.</div>'
+      : '') +
+
+    '<button class="b-dark" id="hAdd">Agregar al pronóstico</button>' +
+
+    (ya.length
+      ? '<p class="mini">' + ya.length + ' renglón(es) cotizados en esta lista:</p>' +
+        ya.map(function (h, i) {
+          return '<div class="fila-lote"><span class="t">' +
+            '<span class="n">' + esc(h.nombre) + ' · ' + h.cantidad + ' ' +
+              esc(h.cantidad === 1 ? h.unidad : plural(h.unidad)) + '</span>' +
+            '<span class="c">' + pesos(h.precio) + ' c/u' +
+              (h.proveedor ? ' · ' + esc(h.proveedor) : '') +
+              ' · <b>' + pesos(h.cantidad * h.precio) + '</b></span></span>' +
+            '<span class="pill p-info">cotizado</span>' +
+            '<button class="b-ghost" data-hquitar="' + i + '" ' +
+              'style="width:auto;padding:8px 12px;margin:0">Quitar</button></div>';
+        }).join('')
+      : '') +
+    '</div>';
+}
+
+function cablearHipotetico(repintar) {
+  var leer = function () {
+    if ($('hNom')) COTIZA.hNom = $('hNom').value;
+    if ($('hCant')) COTIZA.hCant = $('hCant').value;
+    if ($('hUni')) COTIZA.hUni = $('hUni').value;
+    if ($('hPre')) COTIZA.hPre = $('hPre').value;
+    if ($('hProv')) COTIZA.hProv = $('hProv').value;
+  };
+  ['hNom', 'hCant', 'hUni', 'hPre', 'hProv'].forEach(function (id) {
+    if ($(id)) $(id).oninput = leer;
+  });
+
+  /* Al salir del nombre se busca si ya se había cotizado antes. Se busca
+     al salir y no en cada tecla: es una llamada al servidor y nadie
+     necesita una sugerencia a media palabra. */
+  if ($('hNom')) $('hNom').onchange = async function () {
+    leer();
+    var n = String(COTIZA.hNom || '').trim();
+    COTIZA.sugerencia = null;
+    if (n.length >= 3) {
+      try {
+        var r = await enviar({ accion: 'precios_cotizados', q: n }, true);
+        if (r.ok && r.precio) COTIZA.sugerencia = r.precio;
+      } catch (e) {}
+    }
+    repintar();
+  };
+
+  if ($('hUsar')) $('hUsar').onclick = function (e) {
+    e.preventDefault();
+    leer();
+    COTIZA.hPre = COTIZA.sugerencia.precio;
+    COTIZA.hUni = COTIZA.hUni || COTIZA.sugerencia.unidad;
+    COTIZA.hProv = COTIZA.hProv || COTIZA.sugerencia.proveedor;
+    repintar();
+  };
+
+  if ($('hAdd')) $('hAdd').onclick = function () {
+    leer();
+    var nom = String(COTIZA.hNom || '').trim();
+    var cant = Number(COTIZA.hCant);
+    var pre = Number(COTIZA.hPre);
+    if (!nom) return alertar('Dígale cómo se llama: es con lo que se vuelve a reconocer.');
+    if (!(cant > 0)) return alertar('La cantidad tiene que ser mayor que cero.');
+    if (!(pre > 0)) return alertar('Falta el precio que le cotizaron. Sin precio, ' +
+      'el renglón no aporta nada al pronóstico.');
+    COTIZA.hipos = COTIZA.hipos || [];
+    COTIZA.hipos.push({ nombre: nom, cantidad: cant, precio: pre,
+                        unidad: String(COTIZA.hUni || 'pieza').trim() || 'pieza',
+                        proveedor: String(COTIZA.hProv || '').trim() });
+    COTIZA.hNom = ''; COTIZA.hCant = 1; COTIZA.hUni = ''; COTIZA.hPre = '';
+    COTIZA.hProv = ''; COTIZA.sugerencia = null; COTIZA.r = null;
+    repintar();
+  };
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-hquitar]'), function (b) {
+    b.onclick = function () {
+      leer();
+      COTIZA.hipos.splice(Number(this.getAttribute('data-hquitar')), 1);
+      COTIZA.r = null;
+      repintar();
+    };
+  });
+}
+
+/* ---------------- guardar y reabrir ---------------- */
+
+async function guardarPronostico() {
+  var nombre = String(COTIZA.nombre || '').trim();
+  if (!nombre) return alertar('Póngale nombre: es con lo que lo vuelve a encontrar y ' +
+    'con lo que después se compara contra la cirugía real.');
+  if (!COTIZA.filas.length && !(COTIZA.hipos || []).length) {
+    return alertar('No hay nada que pronosticar.');
+  }
+
+  var b = $('cGuardarPron');
+  if (b) { b.disabled = true; b.textContent = 'Guardando…'; }
+  var r;
+  try {
+    r = await enviar({ accion: 'pronostico_guardar',
+      pronostico_id: COTIZA.pronostico_id || '',
+      nombre: nombre, procedimiento: COTIZA.procedimiento || nombre,
+      renglones: renglonesDeCotiza_(),
+      client_id: COTIZA.pronostico_id ? '' : idCliente() }, true);
+  } catch (e) {
+    if (b) { b.disabled = false; b.textContent = 'Guardar como pronóstico'; }
+    return alertar('Sin conexión: no se guardó.');
+  }
+  if (!r.ok) {
+    if (b) { b.disabled = false; b.textContent = 'Guardar como pronóstico'; }
+    return alertar(r.error);
+  }
+  COTIZA.pronostico_id = r.pronostico_id;
+  alertar(r.actualizado ? 'Pronóstico actualizado: ' + r.pronostico_id
+                        : 'Pronóstico guardado: ' + r.pronostico_id);
+  pintarCotizar();
+}
+
+async function pantallaPronosticos() {
+  encabezado('Pronósticos', 'Lo que se estimó, y contra qué salió');
+  pintar('<div class="card"><p class="sub">Cargando…</p></div>');
+
+  var r;
+  try {
+    r = await enviar({ accion: 'pronostico_lista' }, true);
+  } catch (e) {
+    return pintar('<div class="aviso a-err">Sin conexión.</div>' +
+      '<button class="b-ghost" onclick="pantallaInicio()">Volver</button>');
+  }
+  if (!r.ok) return pintar('<div class="aviso a-err">' + esc(r.error) + '</div>' +
+    '<button class="b-ghost" onclick="pantallaInicio()">Volver</button>');
+
+  PRON.lista = r.pronosticos || [];
+
+  pintar(
+    '<div class="card"><h3>' + PRON.lista.length + ' pronóstico(s)</h3>' +
+    '<p class="mini">Un pronóstico es una lista de material con su costo estimado, ' +
+    'para un caso que todavía no ocurre. Puede incluir cosas que aún no compra.</p>' +
+    (r.puede_guardar
+      ? '<button class="b-dark" id="pNuevo">Armar uno nuevo</button>' : '') +
+    '</div>' +
+
+    (PRON.lista.length
+      ? PRON.lista.map(function (x) {
+          return '<div class="fila-lote"><span class="t">' +
+            '<span class="n">' + esc(x.nombre) +
+              (r.ve_costo && x.total !== null ? ' · ' + pesos(x.total) : '') + '</span>' +
+            '<span class="c">' + esc(x.pronostico_id) + ' · ' + x.renglones + ' renglón(es)' +
+              (x.hipoteticos ? ' · ' + x.hipoteticos + ' cotizado(s)' : '') +
+              (x.caja_id ? ' · ' + esc(x.caja_id) : '') +
+              (x.actualizado_en ? ' · ' + esc(String(x.actualizado_en).slice(0, 10)) : '') +
+              '</span></span>' +
+            (x.caja_id
+              ? '<button class="b-dark" data-pcomp="' + esc(x.pronostico_id) + '" ' +
+                'style="width:auto;padding:8px 12px;margin:0">Comparar</button>'
+              : '') +
+            '<button class="b-ghost" data-pabrir="' + esc(x.pronostico_id) + '" ' +
+              'style="width:auto;padding:8px 12px;margin:0">Abrir</button>' +
+            '</div>';
+        }).join('')
+      : '<div class="aviso a-info">Todavía no hay ninguno. Se guardan desde ' +
+        '«Cotizar material», con el botón de abajo.</div>') +
+
+    '<button class="b-ghost" onclick="pantallaInicio()">Volver</button>');
+
+  if ($('pNuevo')) $('pNuevo').onclick = function () {
+    COTIZA = { nombre: '', filas: [], hipos: [], r: null, busca: '',
+               pronostico_id: '', procedimiento: '' };
+    pantallaCotizar();
+  };
+  Array.prototype.forEach.call(document.querySelectorAll('[data-pabrir]'), function (b) {
+    b.onclick = function () { abrirPronostico(this.getAttribute('data-pabrir')); };
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-pcomp]'), function (b) {
+    b.onclick = function () { pantallaPronosticoComparar(this.getAttribute('data-pcomp')); };
+  });
+}
+
+async function abrirPronostico(folio) {
+  encabezado('Pronóstico', folio);
+  pintar('<div class="card"><p class="sub">Recalculando con los precios de hoy…</p></div>');
+  var r;
+  try {
+    r = await enviar({ accion: 'pronostico_abrir', pronostico_id: folio }, true);
+  } catch (e) {
+    return pintar('<div class="aviso a-err">Sin conexión.</div>' +
+      '<button class="b-ghost" onclick="pantallaPronosticos()">Volver</button>');
+  }
+  if (!r.ok) return pintar('<div class="aviso a-err">' + esc(r.error) + '</div>' +
+    '<button class="b-ghost" onclick="pantallaPronosticos()">Volver</button>');
+
+  /* Se vuelve a la pantalla de captura con la lista cargada: así se puede
+     ajustar y volver a guardar sin reescribirla. */
+  COTIZA = {
+    nombre: r.pronostico.nombre, procedimiento: r.pronostico.procedimiento,
+    pronostico_id: r.pronostico.pronostico_id,
+    busca: '', r: null, cambio: r.cambio, total_guardado: r.total_guardado,
+    filas: [], hipos: []
+  };
+  (r.lista || []).forEach(function (x) {
+    if (x.hipotetico) {
+      COTIZA.hipos.push({ nombre: x.nombre, unidad: x.unidad || 'pieza',
+                          cantidad: x.cantidad, precio: x.precio,
+                          proveedor: x.proveedor || '' });
+    } else {
+      var c = null;
+      ((estado.cat || {}).catalogo || []).forEach(function (k) {
+        if (String(k.sku).toUpperCase() === String(x.sku).toUpperCase()) c = k;
+      });
+      COTIZA.filas.push({ sku: x.sku, nombre: (c && c.nombre) || x.sku,
+                          unidad: (c && c.unidad_base) || 'pieza', cantidad: x.cantidad });
+    }
+  });
+  COTIZA.r = r;
+  pantallaCotizar(true);
+}
+
+async function pantallaPronosticoComparar(folio, cajaId) {
+  encabezado('Pronóstico contra realidad', folio);
+  pintar('<div class="card"><p class="sub">Comparando…</p></div>');
+
+  var r;
+  try {
+    r = await enviar({ accion: 'pronostico_comparar',
+                       pronostico_id: folio, caja_id: cajaId || '' }, true);
+  } catch (e) {
+    return pintar('<div class="aviso a-err">Sin conexión.</div>' +
+      '<button class="b-ghost" onclick="pantallaPronosticos()">Volver</button>');
+  }
+  if (!r.ok) {
+    pintar('<div class="aviso a-err">' + esc(r.error) + '</div>' +
+      (r.falta_caja
+        ? '<div class="card"><p class="mini">Para comparar hay que decirle a qué cirugía ' +
+          'corresponde este pronóstico.</p>' +
+          '<button class="b-dark" id="pAmarrar">Amarrarlo a una cirugía</button></div>'
+        : '') +
+      '<button class="b-ghost" id="pV">Volver</button>');
+    if ($('pAmarrar')) $('pAmarrar').onclick = function () { elegirCajaParaPronostico(folio); };
+    $('pV').onclick = function () { pantallaPronosticos(); };
+    return;
+  }
+
+  var signo = r.diferencia > 0 ? '+' : '';
+  var clase = Math.abs(r.diferencia) < 0.005 ? 'a-ok'
+            : (r.diferencia > 0 ? 'a-err' : 'a-warn');
+
+  pintar(
+    '<div class="card"><h3>' + esc(r.nombre) + '</h3>' +
+    '<p class="mini mono">' + esc(r.caja_id) +
+      (r.procedimiento ? ' · ' + esc(r.procedimiento) : '') +
+      (r.paciente ? ' · ' + esc(r.paciente) : '') + '</p></div>' +
+
+    '<div class="card">' +
+    '<div class="fila-lote"><span class="t"><span class="n">Previsto</span>' +
+      '<span class="c">sólo material del catálogo</span></span>' +
+      '<span class="mono">' + pesos(r.previsto) + '</span></div>' +
+    '<div class="fila-lote"><span class="t"><span class="n">Real</span>' +
+      '<span class="c">lo que salió de la caja</span></span>' +
+      '<span class="mono">' + pesos(r.real) + '</span></div>' +
+    '</div>' +
+
+    '<div class="aviso ' + clase + '"><b>' + signo + pesos(r.diferencia) + '</b> ' +
+    (Math.abs(r.diferencia) < 0.005
+      ? 'El pronóstico le atinó.'
+      : (r.diferencia > 0 ? 'costó de más de lo previsto.' : 'costó de menos de lo previsto.')) +
+    '</div>' +
+
+    (r.aviso ? '<div class="aviso a-warn">' + esc(r.aviso) + '</div>' : '') +
+
+    (r.hipoteticos.length
+      ? '<div class="card"><h3>Lo cotizado, aparte</h3>' +
+        '<p class="mini">Esto no se puede comparar contra la caja: no estaba en el almacén, ' +
+        'así que si se usó, salió por fuera. Son ' + pesos(r.total_hipotetico) + ' que ' +
+        'el pronóstico contemplaba y que hay que verificar por su cuenta.</p>' +
+        r.hipoteticos.map(function (h) {
+          return '<div class="fila-lote"><span class="t">' +
+            '<span class="n">' + esc(h.nombre) + '</span>' +
+            '<span class="c">' + h.cantidad + ' ' + esc(plural(h.unidad)) + ' · ' +
+              pesos(h.importe) + (h.proveedor ? ' · ' + esc(h.proveedor) : '') +
+              '</span></span>' +
+            '<span class="pill p-info">cotizado</span></div>';
+        }).join('') + '</div>'
+      : '') +
+
+    '<div class="card"><h3>Renglón por renglón</h3>' +
+    '<p class="mini">Ordenado por lo que más movió la diferencia.</p>' +
+    r.lineas.map(function (l) {
+      var pill = l.estado === 'NO_PREVISTO' ? '<span class="pill p-crit">no estaba previsto</span>'
+               : l.estado === 'NO_SE_USO'   ? '<span class="pill p-neutral">no se usó</span>'
+               : l.estado === 'MAS'         ? '<span class="pill p-warn">salió de más</span>'
+               : l.estado === 'MENOS'       ? '<span class="pill p-ok">salió de menos</span>'
+               : '';
+      return '<div class="fila-lote"><span class="t">' +
+        '<span class="n">' + esc(l.nombre) + '</span>' +
+        '<span class="c">previsto ' + l.cantidad_prevista + ' · real ' + l.cantidad_real +
+          ' ' + esc(plural(l.unidad)) + ' · ' + pesos(l.importe_previsto) + ' → ' +
+          pesos(l.importe_real) +
+          (l.sin_precio ? ' · algún lote sin precio' : '') + '</span></span>' +
+        pill +
+        '<span class="mono">' + (l.diferencia > 0 ? '+' : '') + pesos(l.diferencia) + '</span>' +
+        '</div>';
+    }).join('') + '</div>' +
+
+    '<button class="b-ghost" id="pOtra">Amarrarlo a otra cirugía</button>' +
+    '<button class="b-ghost" id="pV">Volver</button>');
+
+  $('pV').onclick = function () { pantallaPronosticos(); };
+  $('pOtra').onclick = function () { elegirCajaParaPronostico(folio); };
+}
+
+/* Amarrar es decir «este pronóstico era de esta cirugía». Sólo se
+   ofrecen las cerradas: una caja abierta todavía no tiene consumo
+   completo y compararla daría una diferencia que no significa nada. */
+async function elegirCajaParaPronostico(folio) {
+  encabezado('¿De cuál cirugía era?', folio);
+  pintar('<div class="card"><p class="sub">Cargando cirugías cerradas…</p></div>');
+  var r;
+  try {
+    r = await enviar({ accion: 'costos' }, true);
+  } catch (e) {
+    return pintar('<div class="aviso a-err">Sin conexión.</div>' +
+      '<button class="b-ghost" onclick="pantallaPronosticos()">Volver</button>');
+  }
+  if (!r.ok) return pintar('<div class="aviso a-err">' + esc(r.error) + '</div>' +
+    '<button class="b-ghost" onclick="pantallaPronosticos()">Volver</button>');
+
+  var cajas = (r.cirugias || []).slice(0, 60);
+  pintar(
+    '<div class="card"><p class="mini">Sólo salen las cirugías ya cerradas: antes del ' +
+    'cierre el consumo no está completo.</p></div>' +
+    (cajas.length
+      ? cajas.map(function (c) {
+          return '<div class="fila-lote"><span class="t">' +
+            '<span class="n">' + esc(c.paciente || '(sin paciente)') + '</span>' +
+            '<span class="c">' + esc(c.caja_id) + ' · ' + esc(c.procedimiento || '') +
+              (c.cerrada_en ? ' · ' + esc(String(c.cerrada_en).slice(0, 10)) : '') +
+              ' · ' + pesos(c.costo_real) + '</span></span>' +
+            '<button class="b-dark" data-amarrar="' + esc(c.caja_id) + '" ' +
+              'style="width:auto;padding:8px 12px;margin:0">Ésta</button></div>';
+        }).join('')
+      : '<div class="aviso a-info">No hay cirugías cerradas con consumo todavía.</div>') +
+    '<button class="b-ghost" id="pV">Volver</button>');
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-amarrar]'), function (b) {
+    b.onclick = async function () {
+      var caja = this.getAttribute('data-amarrar');
+      try {
+        var res = await enviar({ accion: 'pronostico_amarrar',
+                                 pronostico_id: folio, caja_id: caja }, true);
+        if (!res.ok) return alertar(res.error);
+      } catch (e) { return alertar('Sin conexión: no se amarró.'); }
+      pantallaPronosticoComparar(folio, caja);
+    };
+  });
+  $('pV').onclick = function () { pantallaPronosticos(); };
+}
+
+/* ---------------- costeo por paciente ---------------- */
+
+async function pantallaCostoPaciente(periodo, fecha) {
+  CPAC.periodo = periodo || CPAC.periodo || 'mes';
+  CPAC.fecha = fecha || CPAC.fecha || hoyFront_();
+
+  encabezado('Qué costó cada paciente', 'Material de almacén, de las dos vías');
+  pintar('<div class="card"><p class="sub">Calculando…</p></div>');
+
+  var r;
+  try {
+    r = await enviar({ accion: 'costo_paciente', periodo: CPAC.periodo,
+                       fecha: CPAC.fecha, q: CPAC.q || '' }, true);
+  } catch (e) {
+    return pintar('<div class="aviso a-err">Sin conexión.</div>' +
+      '<button class="b-ghost" onclick="pantallaInicio()">Volver</button>');
+  }
+  if (!r.ok) return pintar('<div class="aviso a-err">' + esc(r.error) + '</div>' +
+    '<button class="b-ghost" onclick="pantallaInicio()">Volver</button>');
+
+  var s = r.resumen;
+
+  pintar(
+    '<div class="card">' +
+    '<div class="rejilla">' +
+    ['dia', 'semana', 'mes'].map(function (k) {
+      var txt = k === 'dia' ? 'Día' : (k === 'semana' ? 'Semana' : 'Mes');
+      return '<button class="' + (CPAC.periodo === k ? 'b-dark' : 'b-ghost') +
+        '" data-cpper="' + k + '">' + txt + '</button>';
+    }).join('') + '</div>' +
+    '<div class="campo"><label>Fecha de referencia</label>' +
+    '<input id="cpFecha" type="date" value="' + esc(CPAC.fecha) + '"></div>' +
+    '<div class="buscador">' +
+    '<input id="cpQ" placeholder="Buscar por nombre o número de paciente…" ' +
+      'autocomplete="off" value="' + esc(CPAC.q || '') + '"></div>' +
+    (r.periodo ? '<p class="mini mono">' + esc(r.periodo.etiqueta) + ' · ' +
+      esc(r.periodo.desde) + ' al ' + esc(r.periodo.hasta) + '</p>' : '') + '</div>' +
+
+    '<div class="card"><h3>' + s.pacientes + ' paciente(s) · ' + pesos(s.costo_real) + '</h3>' +
+    '<p class="mini">' + s.con_caja + ' de quirófano · ' + s.con_aplicacion +
+      ' con aplicación directa' +
+      (s.con_ambas ? ' · <b>' + s.con_ambas + ' con las dos cosas</b>' : '') + '</p>' +
+    '<p class="mini">Es material de almacén: no incluye implantes que lleva el médico, ' +
+    'quirófano ni personal. Una cirugía sólo cuenta cuando su caja ya se cerró.</p></div>' +
+
+    (r.pacientes.length
+      ? r.pacientes.map(function (x) {
+          return '<details class="mas"><summary>' +
+            esc(x.nombre) + ' — ' + pesos(x.costo_real) +
+            (x.cobertura < 100 ? ' (' + x.cobertura + ' % costeado)' : '') +
+            '</summary><div>' +
+            '<p class="mini mono">' + (x.paciente_id ? 'paciente ' + esc(x.paciente_id) + ' · ' : '') +
+              x.piezas + ' pieza(s) · fiscal ' + pesos(x.costo_fiscal) + '</p>' +
+            x.cajas.map(function (c) {
+              return '<div class="fila-lote"><span class="t">' +
+                '<span class="n">' + esc(c.procedimiento || 'Cirugía') + '</span>' +
+                '<span class="c">' + esc(c.caja_id) + ' · ' + esc(c.fecha) + ' · ' +
+                  c.piezas + ' pieza(s)</span></span>' +
+                '<span class="pill p-info">caja</span>' +
+                '<span class="mono">' + pesos(c.costo_real) + '</span></div>';
+            }).join('') +
+            x.aplicaciones.map(function (a) {
+              return '<div class="fila-lote"><span class="t">' +
+                '<span class="n">' + esc(a.procedimiento || 'Aplicación') + '</span>' +
+                '<span class="c">' + esc(a.folio) + ' · ' + esc(a.fecha) + ' · ' +
+                  a.piezas + ' pieza(s)</span></span>' +
+                '<span class="pill p-neutral">directa</span>' +
+                '<span class="mono">' + pesos(a.costo_real) + '</span></div>';
+            }).join('') +
+            '</div></details>';
+        }).join('')
+      : '<div class="aviso a-info">Nadie consumió material en ese periodo' +
+        (CPAC.q ? ' con ese nombre' : '') + '.</div>') +
+
+    '<button class="b-ghost" onclick="pantallaInicio()">Volver</button>');
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-cpper]'), function (b) {
+    b.onclick = function () { pantallaCostoPaciente(this.getAttribute('data-cpper'), CPAC.fecha); };
+  });
+  $('cpFecha').onchange = function () { pantallaCostoPaciente(CPAC.periodo, this.value); };
+  var q = $('cpQ');
+  q.onchange = function () { CPAC.q = this.value; pantallaCostoPaciente(CPAC.periodo, CPAC.fecha); };
+  q.onkeydown = function (e) {
+    if (e.key === 'Enter') { CPAC.q = this.value; pantallaCostoPaciente(CPAC.periodo, CPAC.fecha); }
+  };
+}
+
 function pantallaInicio() {
   encabezado('Almacén', estado.sesion ? estado.sesion.nombre : '');
   var c = estado.cat || { catalogo: [], almacenes: [] };
@@ -3532,6 +4069,10 @@ function pantallaInicio() {
        pregunta «¿cuánto cuesta este material?» no es de quirófano. */
     '<button class="baldosa" id="bCotizar">Cotizar material' +
       '<span class="q">Armar una lista y saber qué cuesta</span></button>' +
+    (puedeGuardarPronostico()
+      ? '<button class="baldosa" id="bPron">Pronósticos' +
+        '<span class="q">Lo que se estimó, y contra qué salió</span></button>'
+      : '') +
 
     /* La tercera puerta de salida. Las otras dos tienen dueño —una paciente,
        una cirugía— y por eso existían desde el principio; ésta no lo tiene y
@@ -3607,7 +4148,9 @@ function pantallaInicio() {
       '<button class="baldosa" id="bMin2">Mínimos<span class="q">Cuánto hay que tener siempre</span></button>') +
     '<button class="baldosa" id="bActivos">Activos fijos</button>' +
     (puedeVerCostos()
-      ? '<button class="baldosa" id="bCostos">Qué costó cada cirugía<span class="q">Costo directo de material</span></button>'
+      ? '<button class="baldosa" id="bCostos">Qué costó cada cirugía<span class="q">Costo directo de material</span></button>' +
+        '<button class="baldosa" id="bCostoPac">Qué costó cada paciente' +
+          '<span class="q">Su caja más lo que se le aplicó</span></button>'
       : '') +
     (puedeCostear()
       ? '<button class="baldosa" id="bCostear">Lotes por costear<span class="q">Los que entraron sin precio</span></button>'
@@ -3638,7 +4181,8 @@ function pantallaInicio() {
   if ($('bCajas')) $('bCajas').onclick = function () { pantallaCajas(); };
   if ($('bArmar')) $('bArmar').onclick = function () { pantallaSurtido(); };
   if ($('bCotizar')) $('bCotizar').onclick = function () {
-    COTIZA = { nombre: '', filas: [], r: null, busca: '' };
+    COTIZA = { nombre: '', filas: [], hipos: [], r: null, busca: '',
+               pronostico_id: '', procedimiento: '' };
     pantallaCotizar();
   };
   if ($('bAplicar')) $('bAplicar').onclick = function () { pantallaAplicar(); };
@@ -3661,6 +4205,8 @@ function pantallaInicio() {
   $('bActivos').onclick = function () { location.href = '/activos/'; };
   if ($('bRevis')) $('bRevis').onclick = function () { pantallaRevisiones(); };
   if ($('bCostos')) $('bCostos').onclick = function () { pantallaCostos(); };
+  if ($('bCostoPac')) $('bCostoPac').onclick = function () { pantallaCostoPaciente('mes'); };
+  if ($('bPron')) $('bPron').onclick = function () { pantallaPronosticos(); };
   if ($('bCostear')) $('bCostear').onclick = function () { pantallaPorCostear(); };
   if ($('bUsuarios')) $('bUsuarios').onclick = function () { pantallaUsuarios(); };
   if ($('bAnular')) $('bAnular').onclick = function () { pantallaAnularRecepcion(); };
@@ -4778,7 +5324,8 @@ async function pantallaCostos() {
       '<div class="card"><h3>Cirugía por cirugía</h3>' +
       '<div class="lista">' + r.cirugias.map(function (c) {
         return '<div class="item"><div class="l">' +
-          '<div>' + esc(c.procedimiento) + '</div>' +
+          '<div>' + esc(c.paciente || '(sin paciente)') + '</div>' +
+          '<div class="mini suelta">' + esc(c.procedimiento) + '</div>' +
           '<div class="mini mono suelta">' + esc(c.caja_id) +
             (c.cerrada_en ? ' · ' + esc(String(c.cerrada_en).slice(0, 10)) : '') +
             ' · ' + c.renglones + ' renglón(es)</div></div>' +
@@ -4810,7 +5357,10 @@ async function pantallaCostoCaja(cajaId) {
       '<button class="b-ghost" id="bV">Volver</button>');
 
     pintar(
-      '<div class="card"><h3>' + esc(r.procedimiento || cajaId) + '</h3>' +
+      '<div class="card"><h3>' + esc(r.paciente || r.procedimiento || cajaId) + '</h3>' +
+      (r.paciente && r.procedimiento
+        ? '<p class="mini">' + esc(r.procedimiento) + '</p>' : '') +
+      '<p class="mini mono">' + esc(cajaId) + '</p>' +
       '<div class="lista">' +
       '<div class="item"><div class="l"><div>Costo real</div></div>' +
         '<span class="mono">' + pesos(r.costo_real) + '</span></div>' +
